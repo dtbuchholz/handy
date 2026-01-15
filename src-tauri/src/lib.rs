@@ -5,6 +5,7 @@ mod audio_feedback;
 pub mod audio_toolkit;
 mod clipboard;
 mod commands;
+mod fn_key;
 mod helpers;
 mod input;
 mod llm_client;
@@ -136,6 +137,9 @@ fn initialize_core_logic(app_handle: &AppHandle) {
 
     // Initialize the shortcuts
     shortcut::init_shortcuts(app_handle);
+
+    // Initialize the Fn key listener (for capturing Fn key which can't be handled by global shortcuts)
+    fn_key::init_fn_key_listener(app_handle.clone());
 
     #[cfg(unix)]
     let signals = Signals::new(&[SIGUSR2]).unwrap();
@@ -312,6 +316,9 @@ pub fn run() {
         commands::history::update_history_limit,
         commands::history::update_recording_retention_period,
         helpers::clamshell::is_laptop,
+        fn_key::start_fn_key_recording,
+        fn_key::stop_fn_key_recording,
+        fn_key::refresh_fn_binding_state,
     ]);
 
     #[cfg(debug_assertions)] // <- Only export on non-release builds

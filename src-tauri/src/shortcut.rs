@@ -31,6 +31,11 @@ pub fn init_shortcuts(app: &AppHandle) {
             .cloned()
             .unwrap_or(default_binding);
 
+        // Skip fn bindings - they're handled by the fn_key module, not global shortcuts
+        if is_fn_binding(&binding.current_binding) {
+            continue;
+        }
+
         if let Err(e) = register_shortcut(app, binding) {
             error!("Failed to register shortcut {} during init: {}", id, e);
         }
@@ -73,6 +78,8 @@ pub fn change_binding(
             b.current_binding = binding;
             settings.bindings.insert(id.clone(), b.clone());
             settings::write_settings(&app, settings);
+            // Update Fn binding state in case cancel was changed to/from fn
+            crate::fn_key::update_fn_binding_state(&app);
             return Ok(BindingResponse {
                 success: true,
                 binding: Some(b.clone()),
@@ -81,31 +88,35 @@ pub fn change_binding(
         }
     }
 
-    // Unregister the existing binding
-    if let Err(e) = unregister_shortcut(&app, binding_to_modify.clone()) {
-        let error_msg = format!("Failed to unregister shortcut: {}", e);
-        error!("change_binding error: {}", error_msg);
-    }
-
     // Validate the new shortcut before we touch the current registration
     if let Err(e) = validate_shortcut_string(&binding) {
         warn!("change_binding validation error: {}", e);
         return Err(e);
     }
 
+    // Unregister the existing binding (only if it's not an fn binding - those aren't registered with global shortcuts)
+    if !is_fn_binding(&binding_to_modify.current_binding) {
+        if let Err(e) = unregister_shortcut(&app, binding_to_modify.clone()) {
+            let error_msg = format!("Failed to unregister shortcut: {}", e);
+            error!("change_binding error: {}", error_msg);
+        }
+    }
+
     // Create an updated binding
     let mut updated_binding = binding_to_modify;
-    updated_binding.current_binding = binding;
+    updated_binding.current_binding = binding.clone();
 
-    // Register the new binding
-    if let Err(e) = register_shortcut(&app, updated_binding.clone()) {
-        let error_msg = format!("Failed to register shortcut: {}", e);
-        error!("change_binding error: {}", error_msg);
-        return Ok(BindingResponse {
-            success: false,
-            binding: None,
-            error: Some(error_msg),
-        });
+    // Register the new binding (only if it's not an fn binding - those are handled by fn_key module)
+    if !is_fn_binding(&binding) {
+        if let Err(e) = register_shortcut(&app, updated_binding.clone()) {
+            let error_msg = format!("Failed to register shortcut: {}", e);
+            error!("change_binding error: {}", error_msg);
+            return Ok(BindingResponse {
+                success: false,
+                binding: None,
+                error: Some(error_msg),
+            });
+        }
     }
 
     // Update the binding in the settings
@@ -113,6 +124,9 @@ pub fn change_binding(
 
     // Save the settings
     settings::write_settings(&app, settings);
+
+    // Update Fn binding state (in case we changed to/from fn)
+    crate::fn_key::update_fn_binding_state(&app);
 
     // Return the updated binding
     Ok(BindingResponse {
@@ -626,9 +640,15 @@ pub fn change_app_language_setting(app: AppHandle, language: String) -> Result<(
 
 /// Validate that a shortcut contains at least one non-modifier key.
 /// The tauri-plugin-global-shortcut library requires at least one main key.
+/// Special case: "fn" is allowed as a standalone shortcut (handled via rdev, not global shortcuts).
 fn validate_shortcut_string(raw: &str) -> Result<(), String> {
     if raw.trim().is_empty() {
         return Err("Shortcut cannot be empty".into());
+    }
+
+    // Special case: "fn" is a valid standalone shortcut (handled by fn_key module)
+    if raw.trim().to_lowercase() == "fn" {
+        return Ok(());
     }
 
     let modifiers = [
@@ -646,12 +666,24 @@ fn validate_shortcut_string(raw: &str) -> Result<(), String> {
     }
 }
 
+/// Check if a binding uses the Fn key (handled specially via rdev)
+fn is_fn_binding(binding: &str) -> bool {
+    binding.trim().to_lowercase() == "fn"
+}
+
 /// Temporarily unregister a binding while the user is editing it in the UI.
 /// This avoids firing the action while keys are being recorded.
 #[tauri::command]
 #[specta::specta]
 pub fn suspend_binding(app: AppHandle, id: String) -> Result<(), String> {
+    // Notify fn_key module that we're recording a shortcut
+    crate::fn_key::set_recording_shortcut(true);
+
     if let Some(b) = settings::get_bindings(&app).get(&id).cloned() {
+        // Skip fn bindings - they're not registered with global shortcuts
+        if is_fn_binding(&b.current_binding) {
+            return Ok(());
+        }
         if let Err(e) = unregister_shortcut(&app, b) {
             error!("suspend_binding error for id '{}': {}", id, e);
             return Err(e);
@@ -664,7 +696,14 @@ pub fn suspend_binding(app: AppHandle, id: String) -> Result<(), String> {
 #[tauri::command]
 #[specta::specta]
 pub fn resume_binding(app: AppHandle, id: String) -> Result<(), String> {
+    // Notify fn_key module that we're done recording
+    crate::fn_key::set_recording_shortcut(false);
+
     if let Some(b) = settings::get_bindings(&app).get(&id).cloned() {
+        // Skip fn bindings - they're not registered with global shortcuts
+        if is_fn_binding(&b.current_binding) {
+            return Ok(());
+        }
         if let Err(e) = register_shortcut(&app, b) {
             error!("resume_binding error for id '{}': {}", id, e);
             return Err(e);

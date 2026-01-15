@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { type } from "@tauri-apps/plugin-os";
+import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import {
   getKeyName,
   formatKeyCombination,
@@ -12,6 +13,11 @@ import { SettingContainer } from "../ui/SettingContainer";
 import { useSettings } from "../../hooks/useSettings";
 import { commands } from "@/bindings";
 import { toast } from "sonner";
+
+// Event payload from backend when Fn key state changes
+interface FnKeyEvent {
+  pressed: boolean;
+}
 
 interface HandyShortcutProps {
   descriptionMode?: "inline" | "tooltip";
@@ -71,11 +77,25 @@ export const HandyShortcut: React.FC<HandyShortcutProps> = ({
     detectOsType();
   }, []);
 
+  // Refs to track current state for use in event handlers (avoids stale closure issues)
+  const keyPressedRef = useRef<string[]>([]);
+  const recordedKeysRef = useRef<string[]>([]);
+
+  // Keep refs in sync with state
+  useEffect(() => {
+    keyPressedRef.current = keyPressed;
+  }, [keyPressed]);
+
+  useEffect(() => {
+    recordedKeysRef.current = recordedKeys;
+  }, [recordedKeys]);
+
   useEffect(() => {
     // Only add event listeners when we're in editing mode
     if (editingShortcutId === null) return;
 
     let cleanup = false;
+    let fnKeyPressed = false;
 
     // Keyboard event listeners
     const handleKeyDown = async (e: KeyboardEvent) => {
@@ -105,10 +125,9 @@ export const HandyShortcut: React.FC<HandyShortcutProps> = ({
       const rawKey = getKeyName(e, osType);
       const key = normalizeKey(rawKey);
 
-      if (!keyPressed.includes(key)) {
+      if (!keyPressedRef.current.includes(key)) {
         setKeyPressed((prev) => [...prev, key]);
-        // Also add to recorded keys if not already there
-        if (!recordedKeys.includes(key)) {
+        if (!recordedKeysRef.current.includes(key)) {
           setRecordedKeys((prev) => [...prev, key]);
         }
       }
@@ -118,77 +137,102 @@ export const HandyShortcut: React.FC<HandyShortcutProps> = ({
       if (cleanup) return;
       e.preventDefault();
 
-      // Get the key with OS-specific naming and normalize it
       const rawKey = getKeyName(e, osType);
       const key = normalizeKey(rawKey);
 
-      // Remove from currently pressed keys
-      setKeyPressed((prev) => prev.filter((k) => k !== key));
-
-      // If no keys are pressed anymore, commit the shortcut
-      const updatedKeyPressed = keyPressed.filter((k) => k !== key);
-      if (updatedKeyPressed.length === 0 && recordedKeys.length > 0) {
-        // Create the shortcut string from all recorded keys
-        // Sort keys so modifiers come first, then the main key
-        const modifiers = [
-          "ctrl",
-          "control",
-          "shift",
-          "alt",
-          "option",
-          "meta",
-          "command",
-          "cmd",
-          "super",
-          "win",
-          "windows",
-        ];
-        const sortedKeys = recordedKeys.sort((a, b) => {
-          const aIsModifier = modifiers.includes(a.toLowerCase());
-          const bIsModifier = modifiers.includes(b.toLowerCase());
-          if (aIsModifier && !bIsModifier) return -1;
-          if (!aIsModifier && bIsModifier) return 1;
-          return 0;
-        });
-        const newShortcut = sortedKeys.join("+");
-
-        if (editingShortcutId && bindings[editingShortcutId]) {
-          try {
-            await updateBinding(editingShortcutId, newShortcut);
-          } catch (error) {
-            console.error("Failed to change binding:", error);
-            toast.error(
-              t("settings.general.shortcut.errors.set", {
-                error: String(error),
-              }),
-            );
-
-            // Reset to original binding on error
-            if (originalBinding) {
-              try {
-                await updateBinding(editingShortcutId, originalBinding);
-              } catch (resetError) {
-                console.error("Failed to reset binding:", resetError);
-                toast.error(t("settings.general.shortcut.errors.reset"));
-              }
-            }
-          }
-
-          // Exit editing mode and reset states
-          setEditingShortcutId(null);
-          setKeyPressed([]);
-          setRecordedKeys([]);
-          setOriginalBinding("");
+      setKeyPressed((prev) => {
+        const updated = prev.filter((k) => k !== key);
+        // Check if we should commit using the updated state
+        if (
+          updated.length === 0 &&
+          !fnKeyPressed &&
+          recordedKeysRef.current.length > 0
+        ) {
+          commitShortcut();
         }
+        return updated;
+      });
+    };
+
+    // Handle Fn key events from backend (Fn key can't be captured via JS keyboard events)
+    const handleFnKeyEvent = async (event: { payload: FnKeyEvent }) => {
+      if (cleanup) return;
+      const { pressed } = event.payload;
+      fnKeyPressed = pressed;
+
+      if (pressed) {
+        if (!keyPressedRef.current.includes("fn")) {
+          setKeyPressed((prev) => [...prev, "fn"]);
+        }
+        if (!recordedKeysRef.current.includes("fn")) {
+          setRecordedKeys((prev) => [...prev, "fn"]);
+        }
+      } else {
+        setKeyPressed((prev) => {
+          const updated = prev.filter((k) => k !== "fn");
+          if (updated.length === 0 && recordedKeysRef.current.length > 0) {
+            commitShortcut();
+          }
+          return updated;
+        });
       }
     };
 
-    // Add click outside handler
+    const commitShortcut = async () => {
+      const modifiers = [
+        "ctrl",
+        "control",
+        "shift",
+        "alt",
+        "option",
+        "meta",
+        "command",
+        "cmd",
+        "super",
+        "win",
+        "windows",
+      ];
+      const sortedKeys = [...recordedKeysRef.current].sort((a, b) => {
+        const aIsModifier = modifiers.includes(a.toLowerCase());
+        const bIsModifier = modifiers.includes(b.toLowerCase());
+        if (aIsModifier && !bIsModifier) return -1;
+        if (!aIsModifier && bIsModifier) return 1;
+        return 0;
+      });
+      const newShortcut = sortedKeys.join("+");
+
+      if (editingShortcutId && bindings[editingShortcutId]) {
+        try {
+          await updateBinding(editingShortcutId, newShortcut);
+        } catch (error) {
+          console.error("Failed to change binding:", error);
+          toast.error(
+            t("settings.general.shortcut.errors.set", {
+              error: String(error),
+            }),
+          );
+
+          if (originalBinding) {
+            try {
+              await updateBinding(editingShortcutId, originalBinding);
+            } catch (resetError) {
+              console.error("Failed to reset binding:", resetError);
+              toast.error(t("settings.general.shortcut.errors.reset"));
+            }
+          }
+        }
+
+        setEditingShortcutId(null);
+        setKeyPressed([]);
+        setRecordedKeys([]);
+        setOriginalBinding("");
+      }
+    };
+
     const handleClickOutside = async (e: MouseEvent) => {
       if (cleanup) return;
       const activeElement = shortcutRefs.current.get(editingShortcutId);
       if (activeElement && !activeElement.contains(e.target as Node)) {
-        // Cancel shortcut recording and restore original binding
         if (editingShortcutId && originalBinding) {
           try {
             await updateBinding(editingShortcutId, originalBinding);
@@ -206,6 +250,15 @@ export const HandyShortcut: React.FC<HandyShortcutProps> = ({
       }
     };
 
+    // Set up Fn key event listener from backend
+    const fnKeyListenPromise = listen<FnKeyEvent>(
+      "fn-key-event",
+      handleFnKeyEvent,
+    ).catch((error) => {
+      console.error("Failed to set up Fn key event listener:", error);
+      return null;
+    });
+
     window.addEventListener("keydown", handleKeyDown);
     window.addEventListener("keyup", handleKeyUp);
     window.addEventListener("click", handleClickOutside);
@@ -215,16 +268,9 @@ export const HandyShortcut: React.FC<HandyShortcutProps> = ({
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("keyup", handleKeyUp);
       window.removeEventListener("click", handleClickOutside);
+      fnKeyListenPromise.then((unlisten) => unlisten?.());
     };
-  }, [
-    keyPressed,
-    recordedKeys,
-    editingShortcutId,
-    bindings,
-    originalBinding,
-    updateBinding,
-    osType,
-  ]);
+  }, [editingShortcutId, bindings, originalBinding, updateBinding, osType, t]);
 
   // Start recording a new shortcut
   const startRecording = async (id: string) => {
